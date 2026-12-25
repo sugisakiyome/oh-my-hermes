@@ -14,6 +14,12 @@ from .cache import (
     save_codegraph_cache,
     scan_looks_truncated,
 )
+from .languages import (
+    extractor_for_path,
+    language_for_path,
+    module_name_for_script_path,
+    resolve_script_import,
+)
 from .schema import CLAIM_BOUNDARY, CODEGRAPH_SCHEMA_VERSION, resolve_repo_root, utc_now
 
 
@@ -48,10 +54,11 @@ def build_codegraph(
     """
     repo_root = resolve_repo_root(repo)
     warnings: list[str] = []
-    python_paths = list(_iter_python_files(repo_root, warnings))
+    python_paths, script_paths = _iter_source_files(repo_root, warnings)
     scripts, package_dirs = _read_pyproject_scripts(repo_root, warnings)
     module_to_paths = _module_to_paths(repo_root, python_paths, package_dirs)
     package_script_tags = _package_script_tags_by_path(repo_root, module_to_paths, scripts, package_dirs)
+    script_scanned_paths = {_relative_path(repo_root, path) for path in script_paths}
     cache_dir = codegraph_cache_dir(repo_root) if use_cache else None
     cached_entries = (
         load_codegraph_cache(cache_dir, repo_root=repo_root, package_dirs=package_dirs)
@@ -67,13 +74,19 @@ def build_codegraph(
     parsed_file_count = 0
     reparsed_file_count = 0
 
-    for path in python_paths:
+    scanned: list[tuple[Path, str]] = [(path, "python") for path in python_paths] + [
+        (path, language_for_path(str(path)) or "typescript") for path in script_paths
+    ]
+    for path, language in scanned:
         rel_path = _relative_path(repo_root, path)
-        module_names = _module_names_for_path(repo_root, path, package_dirs)
-        primary_module = module_names[0] if module_names else rel_path.removesuffix(".py").replace("/", ".")
+        if language == "python":
+            module_names = _module_names_for_path(repo_root, path, package_dirs)
+            primary_module = module_names[0] if module_names else rel_path.removesuffix(".py").replace("/", ".")
+        else:
+            primary_module = module_name_for_script_path(rel_path)
         record: dict[str, Any] = {
             "path": rel_path,
-            "kind": "python",
+            "kind": language,
             "imports": [],
             "defines": [],
             "entrypoint_tags": _entrypoint_tags(rel_path, package_script_tags.get(rel_path, [])),
@@ -98,10 +111,12 @@ def build_codegraph(
             entry = cached
         elif stat_result is None:
             imports, file_symbols, error_message = [], [], stat_error
-        else:
+        elif language == "python":
             imports, file_symbols, error_message = _scan_python_file(
                 path, rel_path=rel_path, primary_module=primary_module
             )
+        else:
+            imports, file_symbols, error_message = _scan_script_file(path, rel_path=rel_path)
         if error_message:
             parse_error_count += 1
             record["parse_error"] = error_message
@@ -132,7 +147,13 @@ def build_codegraph(
             module = str(item["module"])
             name = item.get("name")
             edge_keys.add((rel_path, _import_edge_target(item), "imports"))
-            for internal_path in _resolve_internal_import(module, str(name) if name else None, module_to_paths):
+            if language == "python":
+                internal_paths = _resolve_internal_import(
+                    module, str(name) if name else None, module_to_paths
+                )
+            else:
+                internal_paths = resolve_script_import(rel_path, module, script_scanned_paths)
+            for internal_path in internal_paths:
                 edge_keys.add((rel_path, internal_path, "imports_internal"))
 
     if cache_dir is not None:
@@ -167,7 +188,8 @@ def build_codegraph(
     warnings = sorted(dict.fromkeys(warnings))
     stats = {
         "file_count": len(files),
-        "python_file_count": len(files),
+        "python_file_count": sum(1 for record in files if record["kind"] == "python"),
+        "script_file_count": sum(1 for record in files if record["kind"] != "python"),
         "parsed_file_count": parsed_file_count,
         "parse_error_count": parse_error_count,
         "symbol_count": len(symbols),
@@ -203,8 +225,25 @@ def _scan_python_file(
     return imports, file_symbols, ""
 
 
-def _iter_python_files(repo_root: Path, warnings: list[str]) -> list[Path]:
-    paths: list[Path] = []
+def _scan_script_file(
+    path: Path, *, rel_path: str
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
+    """Extract one TypeScript/JavaScript file into `(imports, symbols, error)`."""
+    extractor = extractor_for_path(rel_path)
+    if extractor is None:
+        return [], [], f"ValueError: no language extractor for {rel_path}"
+    try:
+        source = path.read_text(encoding="utf-8").removeprefix("\ufeff")
+    except (OSError, UnicodeDecodeError) as exc:
+        return [], [], f"{type(exc).__name__}: {exc}"
+    imports, file_symbols = extractor.extract(source, rel_path)
+    return imports, file_symbols, ""
+
+
+def _iter_source_files(repo_root: Path, warnings: list[str]) -> tuple[list[Path], list[Path]]:
+    """Return `(python_paths, script_paths)` for the scanned tree, both sorted."""
+    python_paths: list[Path] = []
+    script_paths: list[Path] = []
 
     def on_walk_error(exc: OSError) -> None:
         location = exc.filename or str(repo_root)
@@ -227,7 +266,8 @@ def _iter_python_files(repo_root: Path, warnings: list[str]) -> list[Path]:
             if not _is_excluded_dir(rel_parts + (name,))
         ]
         for file_name in sorted(file_names):
-            if not file_name.endswith(".py"):
+            is_python = file_name.endswith(".py")
+            if not is_python and extractor_for_path(file_name) is None:
                 continue
             path = current / file_name
             if _is_excluded_dir(path.parent.relative_to(repo_root).parts):
@@ -235,8 +275,9 @@ def _iter_python_files(repo_root: Path, warnings: list[str]) -> list[Path]:
             if path.is_symlink():
                 warnings.append(f"skipped_symlink: {_relative_path(repo_root, path)}")
                 continue
-            paths.append(path)
-    return sorted(paths, key=lambda path: _relative_path(repo_root, path))
+            (python_paths if is_python else script_paths).append(path)
+    key = lambda path: _relative_path(repo_root, path)  # noqa: E731 - sort key shared by both lists
+    return sorted(python_paths, key=key), sorted(script_paths, key=key)
 
 
 def _is_excluded_dir(parts: tuple[str, ...]) -> bool:

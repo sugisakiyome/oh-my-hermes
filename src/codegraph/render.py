@@ -79,7 +79,7 @@ def render_summary_text(summary: dict[str, Any]) -> str:
         f"Repo: {summary['repo_root']}",
         f"Generated: {summary['generated_at']}",
         "Stats",
-        f"  Files: {stats['file_count']} Python ({stats['parsed_file_count']} parsed, {stats['parse_error_count']} parse errors)",
+        f"  Files: {stats['file_count']} ({stats['python_file_count']} Python, {stats.get('script_file_count', 0)} TypeScript/JavaScript) ({stats['parsed_file_count']} parsed, {stats['parse_error_count']} parse errors)",
         f"  Symbols: {stats['symbol_count']}",
         f"  Edges: {stats['edge_count']} ({stats['internal_import_edge_count']} internal imports)",
         f"  Entrypoint files: {stats['entrypoint_file_count']}",

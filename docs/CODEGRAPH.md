@@ -128,7 +128,7 @@ execution, review, CI, merge-readiness, or merge evidence.
 
 ## OMH's own `omh codegraph` commands
 
-The repo's own `omh codegraph` index is stdlib-`ast` and Python-only; for multi-language structural queries the managed `omh-routing/references/structural-code-search.md` reference is the complement. Every subcommand accepts `--repo` (default `.`) and `--json`.
+The repo's own `omh codegraph` index reads Python with stdlib `ast` and TypeScript/JavaScript (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`) with deterministic stdlib text extractors behind one language registry (`src/codegraph/languages.py`); Rust and Go are not extracted yet. The TS/JS extractors read text only (no Node, no tree-sitter, no type checker), do not strip comments, and resolve `imports_internal` edges for relative specifiers only — a `tsconfig` path alias is recorded as an import but never as an internal edge. For queries beyond those languages the managed `omh-routing/references/structural-code-search.md` reference is the complement. Every subcommand accepts `--repo` (default `.`) and `--json`.
 
 | Command | Output |
 | --- | --- |
